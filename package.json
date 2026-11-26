@@ -1,0 +1,10 @@
+{
+  "name": "pani-alarm-server",
+  "version": "1.0.0",
+  "description": "Pani Alarm backend — Node.js, zero dependencies",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true
+}

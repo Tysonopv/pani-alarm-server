@@ -1,0 +1,11 @@
+# Render free web service (see the guide for limits: sleeps after 15 min idle).
+services:
+  - type: web
+    name: pani-alarm-api
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_ENV
+        value: production

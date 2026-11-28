@@ -1,10 +1,15 @@
 /**
  * Pani Alarm — backend starter (Node.js, ZERO dependencies, only built-ins).
+ * Version 1.4.0 — Supabase Postgres storage (see "storage" section below).
  *
  * Run:  node server.js            (listens on PORT env or 3000)
- * Data: ./db.json (created on first run). On Render free tier the filesystem
- *       is EPHEMERAL — use Postgres (Supabase free) for real use; see the guide.
- *       For a quick test this JSON file is fine.
+ * Data: Supabase Postgres (free) via its REST API when SUPABASE_URL and
+ *       SUPABASE_SERVICE_ROLE_KEY are set — permanent, survives Render
+ *       restarts/redeploys. Without them the server falls back to
+ *       ./db.json (created on first run), which is EPHEMERAL on Render
+ *       free — data is lost on restart. See supabase-schema.sql for the
+ *       tables; run it in the Supabase SQL editor before setting the
+ *       env vars. The service-role key NEVER goes in the APK.
  *
  * API (matches the APK in ../apk/www/index.html and the live prototype):
  *   GET  /api/state                    public live state (NO personal details)
@@ -55,7 +60,34 @@ const DB_FILE = path.join(__dirname, "db.json");
 const STREETS = ["Street No. 1","Street No. 2","Street No. 3","Street No. 4","Street No. 5",
   "Street No. 6","Street No. 7","Street No. 8","Street No. 9","Near the temple","Near the parking"];
 
-// ---------- tiny JSON database ----------
+// ---------- storage: Supabase Postgres (PostgREST) with db.json fallback ----------
+// The server keeps the SAME in-memory shape as db.json (admin, customers,
+// bookings, delivered, absences, alarms, failedLogins, lastArrivedAt,
+// fcmTokens), so every route below is unchanged from v1.3.0. Persistence
+// is a write-through layer underneath saveDb():
+//   - Supabase mode: at startup the six tables are loaded into memory;
+//     every saveDb() diffs the in-memory state against the last saved
+//     snapshot and upserts/deletes only the changed rows via the
+//     PostgREST REST API (built-in fetch — still zero dependencies).
+//     Saves are serialised through a queue so two overlapping requests
+//     cannot interleave a diff. A failed persist is logged and retried
+//     on the next save (the snapshot only advances on success), so the
+//     server never crashes just because the database hiccuped.
+//   - Fallback mode (no Supabase env vars): the old db.json behaviour,
+//     byte-for-byte the same as v1.3.0, with a loud startup warning.
+//   - If Supabase IS configured but the load fails (bad key, tables not
+//     created yet), the server logs the reason and falls back to db.json
+//     so the morning water round still works; fix the env vars / run
+//     supabase-schema.sql and restart to switch to permanent storage.
+// The service-role key bypasses Row Level Security and must stay
+// server-side only — it NEVER goes in the APK (see supabase-schema.sql).
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const supabase = SUPABASE_URL && SUPABASE_KEY ? { url: SUPABASE_URL, key: SUPABASE_KEY } : null;
+let storeMode = "json"; // "supabase" once a Supabase load has succeeded
+let lastSavedRows = null;
+
+// ---------- tiny JSON database (shape shared by both storage modes) ----------
 function defaultDb() {
   return { admin: null, customers: [], bookings: {}, delivered: {}, absences: [], alarms: [],
            failedLogins: {}, lastArrivedAt: {}, fcmTokens: [] };
@@ -72,8 +104,197 @@ function loadDb() {
   catch (e) { /* first run */ }
   const d = defaultDb(); fs.writeFileSync(DB_FILE, JSON.stringify(d, null, 2)); return d;
 }
-let db = loadDb();
-function saveDb(d) { db = d; fs.writeFileSync(DB_FILE, JSON.stringify(d, null, 2)); }
+let db = defaultDb();
+
+// --- Supabase row mapping ---
+// One row per entity. Keys used for diffing / upserts / deletes:
+//   customers: id | bookings: customer_id+date | absences: customer_id+start_date
+//   alarms: id | admins: mobile | device_tokens: customer_id
+// A delivered booking is a bookings row with delivered=true (cans is
+// meaningless once delivered — the booking has left Today's Bookings;
+// re-booking flips it back to delivered=false with the new cans).
+// failedLogins (5-wrong-password lockout) and lastArrivedAt (2-min
+// cooldown) are transient server controls; they ride on the single admin
+// row as JSONB so a restart does not clear a lockout or a cooldown.
+// They can only ever be non-empty once an admin exists (checkAdmin
+// returns before touching them while admin is null, and alarms need an
+// admin login), so the admin row always exists when they matter.
+const TABLES = ["customers", "bookings", "absences", "alarms", "admins", "device_tokens"];
+const ROW_KEY = {
+  customers: (r) => r.id,
+  bookings: (r) => r.customer_id + "|" + r.date,
+  absences: (r) => r.customer_id + "|" + r.start_date,
+  alarms: (r) => r.id,
+  admins: (r) => r.mobile,
+  device_tokens: (r) => r.customer_id,
+};
+const ON_CONFLICT = {
+  customers: "id",
+  bookings: "customer_id,date",
+  absences: "customer_id,start_date",
+  alarms: "id",
+  admins: "mobile",
+  device_tokens: "customer_id",
+};
+const DELETE_FILTER = {
+  customers: (r) => "id=eq." + encodeURIComponent(r.id),
+  bookings: (r) => "customer_id=eq." + encodeURIComponent(r.customer_id) + "&date=eq." + encodeURIComponent(r.date),
+  absences: (r) => "customer_id=eq." + encodeURIComponent(r.customer_id) + "&start_date=eq." + encodeURIComponent(r.start_date),
+  alarms: (r) => "id=eq." + encodeURIComponent(r.id),
+  admins: (r) => "mobile=eq." + encodeURIComponent(r.mobile),
+  device_tokens: (r) => "customer_id=eq." + encodeURIComponent(r.customer_id),
+};
+// Canonical JSON (sorted object keys) so a row that only differs in key
+// order is not mistaken for a changed row.
+const canon = (v) => JSON.stringify(v, (_k, val) => {
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const out = {};
+    Object.keys(val).sort().forEach((k) => { out[k] = val[k]; });
+    return out;
+  }
+  return val;
+});
+
+function dbToRows(d) {
+  const rows = { customers: [], bookings: [], absences: [], alarms: [], admins: [], device_tokens: [] };
+  rows.customers = (d.customers || []).map((c) => ({ id: c.id, name: c.name, house: c.house, mobile: c.mobile || "", street: c.street, joined_at: c.joinedAt || Date.now() }));
+  Object.keys(d.bookings || {}).forEach((date) => {
+    Object.keys(d.bookings[date]).forEach((cid) => {
+      rows.bookings.push({ customer_id: cid, date, cans: d.bookings[date][cid], delivered: false });
+    });
+  });
+  Object.keys(d.delivered || {}).forEach((date) => {
+    Object.keys(d.delivered[date]).forEach((cid) => {
+      rows.bookings.push({ customer_id: cid, date, cans: 0, delivered: true });
+    });
+  });
+  rows.absences = (d.absences || []).map((a) => ({ customer_id: a.customerId, start_date: a.start, days: a.days, end_date: a.end }));
+  rows.alarms = (d.alarms || []).map((a) => ({ id: a.id, kind: a.kind, street: a.street, message: a.message, ts: a.ts, stopped: !!a.stopped, delivered_count: a.deliveredCount || 0, fcm: a.fcm ? JSON.parse(JSON.stringify(a.fcm)) : null }));
+  if (d.admin) {
+    // Deep-clone the nested objects: persistDiff diffs against the last
+    // saved snapshot, and failedLogins / lastArrivedAt are mutated
+    // IN PLACE (lock.count += 1, lastArrivedAt[street] = ...). Storing a
+    // reference would make the snapshot mutate with the live db, so the
+    // diff would see "no change" and the lockout / cooldown would never
+    // reach Supabase (and would not survive a restart).
+    rows.admins.push({ mobile: d.admin.mobile, password_hash: d.admin.passwordHash, failed_logins: JSON.parse(JSON.stringify(d.failedLogins || {})), last_arrived_at: JSON.parse(JSON.stringify(d.lastArrivedAt || {})) });
+  }
+  rows.device_tokens = (d.fcmTokens || []).map((t) => ({ customer_id: t.customerId, token: t.token, street: t.street, updated_at: t.updatedAt || Date.now() }));
+  return rows;
+}
+function rowsToDb(rows) {
+  const d = defaultDb();
+  d.customers = (rows.customers || []).map((c) => ({ id: c.id, name: c.name, house: c.house, mobile: c.mobile || "", street: c.street, joinedAt: c.joined_at }));
+  (rows.bookings || []).forEach((b) => {
+    if (b.delivered) { if (!d.delivered[b.date]) d.delivered[b.date] = {}; d.delivered[b.date][b.customer_id] = true; }
+    else { if (!d.bookings[b.date]) d.bookings[b.date] = {}; d.bookings[b.date][b.customer_id] = b.cans; }
+  });
+  d.absences = (rows.absences || []).map((a) => ({ customerId: a.customer_id, start: a.start_date, days: a.days, end: a.end_date }));
+  d.alarms = (rows.alarms || []).map((a) => {
+    const alarm = { id: a.id, kind: a.kind, street: a.street, message: a.message, ts: a.ts, stopped: !!a.stopped, deliveredCount: a.delivered_count || 0 };
+    if (a.fcm) alarm.fcm = a.fcm;
+    return alarm;
+  });
+  d.alarms.sort((x, y) => x.ts - y.ts); // creation order, as in db.json
+  const adm = (rows.admins || [])[0];
+  if (adm) {
+    d.admin = { mobile: adm.mobile, passwordHash: adm.password_hash };
+    d.failedLogins = adm.failed_logins || {};
+    d.lastArrivedAt = adm.last_arrived_at || {};
+  }
+  d.fcmTokens = (rows.device_tokens || []).map((t) => ({ customerId: t.customer_id, token: t.token, street: t.street, updatedAt: t.updated_at }));
+  return d;
+}
+
+async function sbFetch(path, opts) {
+  const res = await fetch(supabase.url + "/rest/v1/" + path, Object.assign({}, opts, {
+    headers: Object.assign({
+      apikey: supabase.key,
+      Authorization: "Bearer " + supabase.key,
+      "Content-Type": "application/json",
+    }, (opts && opts.headers) || {}),
+  }));
+  const text = await res.text();
+  let json = null;
+  if (text) { try { json = JSON.parse(text); } catch (e) {} }
+  if (!res.ok) throw new Error("Supabase " + res.status + " " + ((json && json.message) || text || "").slice(0, 200));
+  return json;
+}
+async function loadFromSupabase() {
+  const rows = {};
+  for (const table of TABLES) {
+    const got = await sbFetch(table + "?select=*");
+    if (!Array.isArray(got)) throw new Error("Supabase returned a non-array for " + table);
+    rows[table] = got;
+  }
+  return rowsToDb(rows);
+}
+async function persistDiff(d) {
+  const next = dbToRows(d);
+  const prev = lastSavedRows;
+  for (const table of TABLES) {
+    const prevByKey = new Map(prev[table].map((r) => [ROW_KEY[table](r), r]));
+    const nextByKey = new Map(next[table].map((r) => [ROW_KEY[table](r), r]));
+    for (const [k, row] of nextByKey) {
+      const old = prevByKey.get(k);
+      if (!old || canon(old) !== canon(row)) {
+        await sbFetch(table + "?on_conflict=" + encodeURIComponent(ON_CONFLICT[table]), {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify(row),
+        });
+      }
+    }
+    for (const [k, row] of prevByKey) {
+      if (!nextByKey.has(k)) {
+        await sbFetch(table + "?" + DELETE_FILTER[table](row), {
+          method: "DELETE",
+          headers: { Prefer: "return=minimal" },
+        });
+      }
+    }
+  }
+  lastSavedRows = JSON.parse(JSON.stringify(next)); // clone: rows must never alias the live db (see dbToRows)
+}
+
+// saveDb is async in v1.4.0 (it was sync in v1.3.0) — every route awaits
+// it, so a response only goes out after the change is durable. It never
+// throws: a failed Supabase persist is logged and retried on the next
+// save (the snapshot only advances on success); the db.json fallback
+// keeps the old sync write.
+let saveQueue = Promise.resolve();
+function saveDb(d) {
+  db = d;
+  if (storeMode !== "supabase") {
+    try { fs.writeFileSync(DB_FILE, JSON.stringify(d, null, 2)); }
+    catch (e) { console.error("[store] db.json write failed:", e.message); }
+    return Promise.resolve(true);
+  }
+  const run = saveQueue.then(() => persistDiff(d).then(() => true).catch((e) => {
+    console.error("[store] Supabase persist failed, will retry on next save:", e.message);
+    return false;
+  }));
+  saveQueue = run.catch(() => {});
+  return run;
+}
+
+async function initStore() {
+  if (!supabase) {
+    db = loadDb();
+    console.log("[store] SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set — using local db.json (EPHEMERAL on Render free: data is lost on restart/redeploy). Set the Supabase env vars for permanent storage.");
+    return;
+  }
+  try {
+    db = await loadFromSupabase();
+    lastSavedRows = dbToRows(db);
+    storeMode = "supabase";
+    console.log("[store] Supabase Postgres connected (" + supabase.url + ") — data is permanent.");
+  } catch (e) {
+    console.error("[store] Supabase load failed (" + e.message + ") — falling back to local db.json. Fix: run supabase-schema.sql in the Supabase SQL editor and set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in Render, then restart.");
+    db = loadDb();
+  }
+}
+
 const uid = () => "id" + Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36);
 const today = () => new Date().toISOString().slice(0, 10);
 const addDays = (s, n) => { const d = new Date(s + "T00:00:00"); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); };
@@ -93,19 +314,19 @@ function readBody(req) {
     req.on("end", () => { try { resolve(JSON.parse(data || "{}")); } catch (e) { resolve({}); } });
   });
 }
-function checkAdmin(body) {
+async function checkAdmin(body) {
   // Returns admin object or null. Enforces: correct mobile + password, and lockout.
   if (!db.admin) return null;
   const now = Date.now();
   const lock = db.failedLogins[body.mobile] || { count: 0, until: 0 };
   if (lock.until > now) return "locked";
   if (body.mobile === db.admin.mobile && hash(body.password || "") === db.admin.passwordHash) {
-    db.failedLogins[body.mobile] = { count: 0, until: 0 }; saveDb(db);
+    db.failedLogins[body.mobile] = { count: 0, until: 0 }; await saveDb(db);
     return db.admin;
   }
   lock.count += 1;
   if (lock.count >= 5) { lock.until = now + 5 * 60 * 1000; lock.count = 0; }
-  db.failedLogins[body.mobile] = lock; saveDb(db);
+  db.failedLogins[body.mobile] = lock; await saveDb(db);
   return null;
 }
 function publicState() {
@@ -198,7 +419,7 @@ async function sendFcmMessage(sa, accessToken, token, data) {
     // Token is dead (app uninstalled / token revoked) — drop it so the
     // next alarm does not waste a call on it.
     db.fcmTokens = (db.fcmTokens || []).filter((t) => t.token !== token);
-    saveDb(db);
+    await saveDb(db);
     return { sent: false, removed: true, error: code };
   }
   return { sent: false, error: code + ": " + (err.message || res.raw || "") };
@@ -231,17 +452,17 @@ const server = http.createServer(async (req, res) => {
   const body = req.method === "POST" ? await readBody(req) : {};
   const t = today();
 
-  if (req.method === "GET" && url.pathname === "/") return send(res, 200, { ok: true, app: "Pani Alarm API", version: "1.3.0" });
+  if (req.method === "GET" && url.pathname === "/") return send(res, 200, { ok: true, app: "Pani Alarm API", version: "1.4.0" });
   if (req.method === "GET" && url.pathname === "/api/state") return send(res, 200, publicState());
 
   if (req.method === "POST" && url.pathname === "/api/admin/register") {
     if (db.admin) return send(res, 400, { ok: false, error: "Admin already registered — only ONE admin mobile is allowed." });
     if (!/^[0-9]{10}$/.test(body.mobile || "") || !body.password) return send(res, 400, { ok: false, error: "Valid 10-digit mobile + password required." });
     db.admin = { mobile: body.mobile, passwordHash: hash(body.password) };
-    saveDb(db); return send(res, 200, { ok: true });
+    await saveDb(db); return send(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/api/admin/login") {
-    const a = checkAdmin(body);
+    const a = await checkAdmin(body);
     if (a === "locked") return send(res, 429, { ok: false, error: "Too many wrong attempts — locked for 5 minutes." });
     if (!a) return send(res, 401, { ok: false, error: "Wrong mobile number or password." });
     return send(res, 200, { ok: true });
@@ -256,11 +477,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 400, { ok: false, error: "New password must be at least 4 characters." });
     db.admin.passwordHash = hash(body.newPassword);
     db.failedLogins[body.mobile] = { count: 0, until: 0 }; // a successful reset clears any lockout
-    saveDb(db);
+    await saveDb(db);
     return send(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/api/admin/state") {
-    const adm = checkAdmin(body);
+    const adm = await checkAdmin(body);
     if (adm === "locked") return send(res, 429, { ok: false, error: "Too many wrong attempts — locked for 5 minutes." });
     if (!adm) return send(res, 401, { ok: false, error: "Admin login required." });
     const todays = db.bookings[t] || {};
@@ -283,7 +504,7 @@ const server = http.createServer(async (req, res) => {
     let c = db.customers.find(x => x.name.toLowerCase() === String(body.name).toLowerCase() && String(x.house).toLowerCase() === String(body.house).toLowerCase());
     if (!c) { c = { id: uid(), name: body.name, house: body.house, mobile: body.mobile || "", street: body.street, joinedAt: Date.now() }; db.customers.push(c); }
     else { c.mobile = body.mobile || c.mobile; c.street = body.street; (db.fcmTokens || []).forEach(t => { if (t.customerId === c.id) t.street = c.street; }); }
-    saveDb(db); return send(res, 200, { ok: true, customerId: c.id });
+    await saveDb(db); return send(res, 200, { ok: true, customerId: c.id });
   }
   if (req.method === "POST" && url.pathname === "/api/customer/update") {
     const c = db.customers.find(x => x.id === body.customerId);
@@ -291,7 +512,7 @@ const server = http.createServer(async (req, res) => {
     if (body.name) c.name = body.name; if (body.house) c.house = body.house;
     if (body.mobile !== undefined) c.mobile = body.mobile;
     if (body.street && STREETS.includes(body.street)) { c.street = body.street; (db.fcmTokens || []).forEach(t => { if (t.customerId === c.id) t.street = c.street; }); }
-    saveDb(db); return send(res, 200, { ok: true });
+    await saveDb(db); return send(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/api/booking") {
     const c = db.customers.find(x => x.id === body.customerId);
@@ -301,13 +522,13 @@ const server = http.createServer(async (req, res) => {
       db.absences = db.absences.filter(a => a.customerId !== c.id);
       db.absences.push({ customerId: c.id, start: t, days, end: addDays(t, days) });
       if (db.bookings[t]) delete db.bookings[t][c.id];
-      saveDb(db); return send(res, 200, { ok: true, pausedUntil: addDays(t, days) });
+      await saveDb(db); return send(res, 200, { ok: true, pausedUntil: addDays(t, days) });
     }
     const cans = Math.min(4, Math.max(1, Number(body.cans) || 1));
     db.absences = db.absences.filter(a => !(a.customerId === c.id && t >= a.start && t < a.end)); // booking cancels pause
     if (db.delivered && db.delivered[t]) delete db.delivered[t][c.id]; // booking again cancels a Delivered mark
     if (!db.bookings[t]) db.bookings[t] = {};
-    db.bookings[t][c.id] = cans; saveDb(db);
+    db.bookings[t][c.id] = cans; await saveDb(db);
     return send(res, 200, { ok: true, cans });
   }
   if (req.method === "POST" && url.pathname === "/api/booking/delivered") {
@@ -315,7 +536,7 @@ const server = http.createServer(async (req, res) => {
     // total for good. Idempotent — marking an already-delivered booking
     // again still answers ok. Re-booking (POST /api/booking) clears the
     // mark, so the booking reappears. Matches the v1.4 APK's call.
-    const adm = checkAdmin(body);
+    const adm = await checkAdmin(body);
     if (adm === "locked") return send(res, 429, { ok: false, error: "Too many wrong attempts — locked for 5 minutes." });
     if (!adm) return send(res, 401, { ok: false, error: "Admin login required." });
     const cid = body.bookingId || body.customerId;
@@ -327,13 +548,13 @@ const server = http.createServer(async (req, res) => {
     if (!todays[cid]) return send(res, 404, { ok: false, error: "No booking for this customer on that day." });
     db.delivered[day][cid] = true;
     delete db.bookings[day][cid];
-    saveDb(db);
+    await saveDb(db);
     return send(res, 200, { ok: true, delivered: true, customerId: cid, day });
   }
   if (req.method === "POST" && url.pathname === "/api/booking/clear-all-delivered") {
     // Every booking of the day marked delivered in one go. Paused
     // customers hold no booking, so they are naturally excluded.
-    const adm = checkAdmin(body);
+    const adm = await checkAdmin(body);
     if (adm === "locked") return send(res, 429, { ok: false, error: "Too many wrong attempts — locked for 5 minutes." });
     if (!adm) return send(res, 401, { ok: false, error: "Admin login required." });
     const day = /^\d{4}-\d{2}-\d{2}$/.test(body.day || "") ? body.day : t;
@@ -342,7 +563,7 @@ const server = http.createServer(async (req, res) => {
     if (!db.delivered) db.delivered = {};
     if (!db.delivered[day]) db.delivered[day] = {};
     ids.forEach(cid => { db.delivered[day][cid] = true; delete db.bookings[day][cid]; });
-    saveDb(db);
+    await saveDb(db);
     return send(res, 200, { ok: true, deliveredCount: ids.length, day });
   }
   if (req.method === "POST" && url.pathname === "/api/customer/delete") {
@@ -351,7 +572,7 @@ const server = http.createServer(async (req, res) => {
     // the test customers are cleaned from live data before launch.
     // Matches the v1.4 APK's call (it first verifies the admin password
     // via /api/admin/login, then calls this endpoint).
-    const adm = checkAdmin(body);
+    const adm = await checkAdmin(body);
     if (adm === "locked") return send(res, 429, { ok: false, error: "Too many wrong attempts — locked for 5 minutes." });
     if (!adm) return send(res, 401, { ok: false, error: "Admin login required." });
     const c = db.customers.find(x => x.id === body.customerId);
@@ -362,15 +583,15 @@ const server = http.createServer(async (req, res) => {
     if (db.delivered) Object.keys(db.delivered).forEach(d => { delete db.delivered[d][id]; });
     db.absences = db.absences.filter(a => a.customerId !== id);
     db.fcmTokens = (db.fcmTokens || []).filter(tok => tok.customerId !== id);
-    saveDb(db);
+    await saveDb(db);
     return send(res, 200, { ok: true, removed: true, customerId: id });
   }
   if (req.method === "POST" && url.pathname === "/api/absence/cancel") {
-    db.absences = db.absences.filter(a => a.customerId !== body.customerId); saveDb(db);
+    db.absences = db.absences.filter(a => a.customerId !== body.customerId); await saveDb(db);
     return send(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/api/alarm") {
-    if (checkAdmin(body) !== db.admin) return send(res, 401, { ok: false, error: "Admin login required." });
+    if ((await checkAdmin(body)) !== db.admin) return send(res, 401, { ok: false, error: "Admin login required." });
     const kind = body.kind;
     if (!["arrived", "tenmin", "notcoming", "parking"].includes(kind)) return send(res, 400, { ok: false, error: "Bad alarm kind." });
     if (kind === "arrived" && !body.street) return send(res, 400, { ok: false, error: "Arrived alarm needs a street." });
@@ -387,7 +608,7 @@ const server = http.createServer(async (req, res) => {
     });
     const alarm = { id: uid(), kind, street: kind === "parking" ? null : (body.street || null),
       message: String(body.message || "").slice(0, 120), ts: Date.now(), stopped: false, deliveredCount: targets.length };
-    db.alarms.push(alarm); saveDb(db);
+    db.alarms.push(alarm); await saveDb(db);
     // Closed-app push: fire-and-forget (never delays the alarm response).
     // The result lands on the alarm record for diagnostics.
     const fcmInfo = { configured: !!loadServiceAccount(), targets: targets.length };
@@ -406,7 +627,7 @@ const server = http.createServer(async (req, res) => {
     if (!Array.isArray(db.fcmTokens)) db.fcmTokens = [];
     db.fcmTokens = db.fcmTokens.filter(t => t.customerId !== c.id && t.token !== token);
     db.fcmTokens.push({ customerId: c.id, token, street: body.street || c.street, updatedAt: Date.now() });
-    saveDb(db);
+    await saveDb(db);
     return send(res, 200, { ok: true });
   }
   if (req.method === "GET" && url.pathname === "/api/fcm/status") {
@@ -415,12 +636,17 @@ const server = http.createServer(async (req, res) => {
       tokenCount: (db.fcmTokens || []).length });
   }
   if (req.method === "POST" && url.pathname === "/api/stop-alarm") {
-    if (checkAdmin(body) !== db.admin) return send(res, 401, { ok: false, error: "Admin login required." });
+    if ((await checkAdmin(body)) !== db.admin) return send(res, 401, { ok: false, error: "Admin login required." });
     const last = db.alarms.filter(a => !a.stopped).slice(-1)[0];
-    if (last) { last.stopped = true; saveDb(db); }
+    if (last) { last.stopped = true; await saveDb(db); }
     return send(res, 200, { ok: true });
   }
   return send(res, 404, { ok: false, error: "Not found: " + req.method + " " + url.pathname });
 });
 
-server.listen(PORT, () => console.log("Pani Alarm API running on port " + PORT));
+// Storage loads first (Supabase, or db.json fallback); the server only
+// starts listening once the data is in memory, so no request can ever
+// see an empty store while a load is still in flight.
+initStore().then(() => {
+  server.listen(PORT, () => console.log("Pani Alarm API v1.4.0 running on port " + PORT + " (storage: " + storeMode + ")"));
+});
